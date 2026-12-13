@@ -15,8 +15,23 @@ const DEFAULT_INVITES = {
   "EVAN-8421": "Evan Hoffman",
   "MATTHEW-3917": "Matthew Thomson",
   "STELLA-6204": "Stella Cavanaugh",
-  "AUSTIN-5183": "Austin Kishmarton"
+  "AUSTIN-5183": "Austin Kishmarton",
+  "QUILT-DEV-7402": "Quilt Tester"
 };
+
+// Reusable multi-device codes (not locked to one device — for testing).
+// Optional Render Env Var: QUILT_UNLIMITED="CODE1,CODE2"
+const DEFAULT_UNLIMITED = ["QUILT-DEV-7402"];
+function isUnlimitedCode(code) {
+  const set = new Set(DEFAULT_UNLIMITED.map((c) => c.trim().toUpperCase()));
+  const envUnl = String(process.env.QUILT_UNLIMITED || "").trim();
+  if (envUnl) {
+    for (const part of envUnl.split(/[,;\n]+/)) {
+      if (part.trim()) set.add(part.trim().toUpperCase());
+    }
+  }
+  return set.has(String(code || "").trim().toUpperCase());
+}
 
 function loadState() {
   const state = { invites: {}, claimed: {}, revoked: [] };
@@ -152,20 +167,22 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 403, { allowed: false, error: "This invite code has been revoked." });
     }
 
-    const existing = authState.claimed[code];
-    if (existing && existing.deviceId !== deviceId) {
-      return sendJson(res, 403, {
-        allowed: false,
-        error: "This invite code has already been used on another device."
-      });
-    }
+    if (!isUnlimitedCode(code)) {
+      const existing = authState.claimed[code];
+      if (existing && existing.deviceId !== deviceId) {
+        return sendJson(res, 403, {
+          allowed: false,
+          error: "This invite code has already been used on another device."
+        });
+      }
 
-    authState.claimed[code] = {
-      deviceId,
-      name: userName,
-      claimedAt: existing?.claimedAt || new Date().toISOString()
-    };
-    saveState();
+      authState.claimed[code] = {
+        deviceId,
+        name: userName,
+        claimedAt: existing?.claimedAt || new Date().toISOString()
+      };
+      saveState();
+    }
 
     const token = signToken({ code, name: userName, deviceId, iat: Date.now() });
     return sendJson(res, 200, { allowed: true, name: userName, token });
