@@ -19,6 +19,7 @@ const DEFAULT_INVITES = {
   "ROMAN-2946": "Roman Voitovych",
   "CARTER-6815": "Carter Brady",
   "JOSHUA-9374": "Joshua Fernando",
+  "IAN-4629": "Ian Dotson",
   "QUILT-DEV-7402": "Quilt Tester"
 };
 
