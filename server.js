@@ -27,7 +27,7 @@ const DEFAULT_INVITES = {
 // Optional Render Env Var: QUILT_UNLIMITED="CODE1,CODE2"
 const DEFAULT_UNLIMITED = ["QUILT-DEV-7402"];
 function isUnlimitedCode(code) {
-  const set = new Set(DEFAULT_UNLIMITED.map((c) => c.trim().toUpperCase()));
+  const set = new Set([...DEFAULT_UNLIMITED, ...(authState?.unlimited || [])].map((c) => c.trim().toUpperCase()));
   const envUnl = String(process.env.QUILT_UNLIMITED || "").trim();
   if (envUnl) {
     for (const part of envUnl.split(/[,;\n]+/)) {
@@ -38,7 +38,7 @@ function isUnlimitedCode(code) {
 }
 
 function loadState() {
-  const state = { invites: {}, claimed: {}, revoked: [] };
+  const state = { invites: {}, claimed: {}, revoked: [], unlimited: [] };
   for (const [k, v] of Object.entries(DEFAULT_INVITES)) {
     state.invites[k.trim().toUpperCase()] = String(v).trim();
   }
@@ -60,6 +60,7 @@ function loadState() {
       if (saved.invites) Object.assign(state.invites, saved.invites);
       if (saved.claimed) Object.assign(state.claimed, saved.claimed);
       if (Array.isArray(saved.revoked)) state.revoked = saved.revoked;
+      if (Array.isArray(saved.unlimited)) state.unlimited = saved.unlimited;
     }
   } catch {}
   return state;
@@ -218,10 +219,12 @@ const server = http.createServer(async (req, res) => {
     if (key !== ADMIN_KEY) return sendJson(res, 401, { error: "Unauthorized" });
 
     if (pathname === "/auth/admin/list" && req.method === "GET") {
+      const unlimitedList = [...new Set([...DEFAULT_UNLIMITED, ...(authState.unlimited || [])])];
       return sendJson(res, 200, {
         invites: authState.invites,
         claimed: authState.claimed,
-        revoked: [...getRevokedSet()]
+        revoked: [...getRevokedSet()],
+        unlimited: unlimitedList
       });
     }
     if (pathname === "/auth/admin/create" && req.method === "POST") {
@@ -232,8 +235,17 @@ const server = http.createServer(async (req, res) => {
       const code = String(body.code || `${prefix}-${crypto.randomInt(1000, 9999)}`).trim().toUpperCase();
       authState.invites[code] = name;
       delete authState.claimed[code];
+      if (body.unlimited && !authState.unlimited.includes(code)) authState.unlimited.push(code);
       saveState();
-      return sendJson(res, 200, { created: true, code, name });
+      return sendJson(res, 200, { created: true, code, name, unlimited: Boolean(body.unlimited) });
+    }
+    if (pathname === "/auth/admin/reset" && req.method === "POST") {
+      const body = await readJsonBody(req);
+      const code = String(body.code || "").trim().toUpperCase();
+      if (!code || !authState.invites[code]) return sendJson(res, 400, { error: "Code not found" });
+      delete authState.claimed[code];
+      saveState();
+      return sendJson(res, 200, { reset: true, code });
     }
     if (pathname === "/auth/admin/revoke" && req.method === "POST") {
       const body = await readJsonBody(req);
@@ -242,6 +254,13 @@ const server = http.createServer(async (req, res) => {
       if (!authState.revoked.includes(target)) authState.revoked.push(target);
       saveState();
       return sendJson(res, 200, { revoked: true, target });
+    }
+    if (pathname === "/auth/admin/unrevoke" && req.method === "POST") {
+      const body = await readJsonBody(req);
+      const target = String(body.target || "").trim().toLowerCase();
+      authState.revoked = authState.revoked.filter((x) => String(x).trim().toLowerCase() !== target);
+      saveState();
+      return sendJson(res, 200, { unrevoked: true, target });
     }
   }
 
