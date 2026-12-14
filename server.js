@@ -72,11 +72,48 @@ function loadState() {
 
 const authState = loadState();
 
+async function upstashCmd(args) {
+  if (!UPSTASH_URL || !UPSTASH_TOKEN) return null;
+  try {
+    const res = await fetch(UPSTASH_URL, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${UPSTASH_TOKEN}`,
+        "Content-Type": "application/json"
+      },
+      body: JSON.stringify(args)
+    });
+    if (!res.ok) return null;
+    return await res.json();
+  } catch {
+    return null;
+  }
+}
+
 function saveState() {
   try {
     fs.writeFileSync(STATE_FILE, JSON.stringify(authState, null, 2), "utf8");
   } catch {}
+  upstashCmd(["SET", "quilt_auth_state_v1", JSON.stringify(authState)]);
 }
+
+async function hydrateAuthFromCloud() {
+  const json = await upstashCmd(["GET", "quilt_auth_state_v1"]);
+  if (!json?.result) return;
+  try {
+    const saved = typeof json.result === "string" ? JSON.parse(json.result) : json.result;
+    if (saved.invites) Object.assign(authState.invites, saved.invites);
+    if (saved.claimed) Object.assign(authState.claimed, saved.claimed);
+    if (Array.isArray(saved.revoked)) authState.revoked = [...new Set([...authState.revoked, ...saved.revoked])];
+    if (Array.isArray(saved.unlimited)) authState.unlimited = [...new Set([...authState.unlimited, ...saved.unlimited])];
+    // Re-apply DEFAULT_INVITES so built-in codes always exist
+    for (const [k, v] of Object.entries(DEFAULT_INVITES)) {
+      if (!authState.invites[k]) authState.invites[k] = v;
+    }
+    console.log("Hydrated auth state from Upstash Redis.");
+  } catch {}
+}
+hydrateAuthFromCloud();
 
 function getRevokedSet() {
   const set = new Set(authState.revoked.map((x) => String(x).trim().toLowerCase()));
@@ -159,30 +196,18 @@ function loadChatState() {
 const chatState = loadChatState();
 
 async function persistChatToCloud() {
-  if (!UPSTASH_URL || !UPSTASH_TOKEN) return;
-  try {
-    await fetch(`${UPSTASH_URL}/set/quilt_chat_state_v1`, {
-      method: "POST",
-      headers: { Authorization: `Bearer ${UPSTASH_TOKEN}`, "Content-Type": "application/json" },
-      body: JSON.stringify(chatState)
-    });
-  } catch {}
+  await upstashCmd(["SET", "quilt_chat_state_v1", JSON.stringify(chatState)]);
 }
 
 async function hydrateChatFromCloud() {
-  if (!UPSTASH_URL || !UPSTASH_TOKEN) return;
+  const json = await upstashCmd(["GET", "quilt_chat_state_v1"]);
+  if (!json?.result) return;
   try {
-    const res = await fetch(`${UPSTASH_URL}/get/quilt_chat_state_v1`, {
-      headers: { Authorization: `Bearer ${UPSTASH_TOKEN}` }
-    });
-    if (!res.ok) return;
-    const json = await res.json();
-    if (json?.result) {
-      const parsed = typeof json.result === "string" ? JSON.parse(json.result) : json.result;
-      if (Array.isArray(parsed.general)) chatState.general = parsed.general;
-      if (parsed.dms) chatState.dms = parsed.dms;
-      if (parsed.requests) chatState.requests = parsed.requests;
-    }
+    const parsed = typeof json.result === "string" ? JSON.parse(json.result) : json.result;
+    if (Array.isArray(parsed.general)) chatState.general = parsed.general;
+    if (parsed.dms) chatState.dms = parsed.dms;
+    if (parsed.requests) chatState.requests = parsed.requests;
+    console.log("Hydrated chat state from Upstash Redis.");
   } catch {}
 }
 hydrateChatFromCloud();
@@ -477,6 +502,7 @@ const server = http.createServer(async (req, res) => {
     let reqObj = chatState.requests[key];
 
     if (!reqObj || reqObj.status === "declined") {
+      // First message automatically creates a pending Message Request!
       reqObj = {
         id: "r_" + crypto.randomBytes(5).toString("hex"),
         from: user.name,
@@ -528,7 +554,7 @@ const server = http.createServer(async (req, res) => {
     "Content-Type": "text/plain; charset=utf-8",
     "Access-Control-Allow-Origin": "*"
   });
-  res.end("quilt-wisp online");
+  res.end(`quilt-wisp online | storage: ${UPSTASH_URL && UPSTASH_TOKEN ? "upstash-redis" : "local-ephemeral"}`);
 });
 
 server.on("upgrade", (req, socket, head) => {
