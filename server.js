@@ -43,7 +43,7 @@ function isUnlimitedCode(code) {
 }
 
 function loadState() {
-  const state = { invites: {}, claimed: {}, revoked: [], unlimited: [] };
+  const state = { invites: {}, claimed: {}, revoked: [], unlimited: [], bannedDevices: {}, shutdown: false, shutdownAt: null };
   for (const [k, v] of Object.entries(DEFAULT_INVITES)) {
     state.invites[k.trim().toUpperCase()] = String(v).trim();
   }
@@ -65,6 +65,9 @@ function loadState() {
       if (saved.claimed) Object.assign(state.claimed, saved.claimed);
       if (Array.isArray(saved.revoked)) state.revoked = saved.revoked;
       if (Array.isArray(saved.unlimited)) state.unlimited = saved.unlimited;
+      if (saved.bannedDevices && typeof saved.bannedDevices === "object") state.bannedDevices = saved.bannedDevices;
+      if (typeof saved.shutdown === "boolean") state.shutdown = saved.shutdown;
+      if (saved.shutdownAt) state.shutdownAt = saved.shutdownAt;
     }
   } catch {}
   return state;
@@ -106,6 +109,9 @@ async function hydrateAuthFromCloud() {
     if (saved.claimed) Object.assign(authState.claimed, saved.claimed);
     if (Array.isArray(saved.revoked)) authState.revoked = [...new Set([...authState.revoked, ...saved.revoked])];
     if (Array.isArray(saved.unlimited)) authState.unlimited = [...new Set([...authState.unlimited, ...saved.unlimited])];
+    if (saved.bannedDevices && typeof saved.bannedDevices === "object") Object.assign(authState.bannedDevices, saved.bannedDevices);
+    if (typeof saved.shutdown === "boolean") authState.shutdown = saved.shutdown;
+    if (saved.shutdownAt) authState.shutdownAt = saved.shutdownAt;
     // Re-apply DEFAULT_INVITES so built-in codes always exist
     for (const [k, v] of Object.entries(DEFAULT_INVITES)) {
       if (!authState.invites[k]) authState.invites[k] = v;
@@ -133,6 +139,12 @@ function isRevoked(name, deviceId, code) {
     rev.has(String(deviceId || "").trim().toLowerCase()) ||
     rev.has(String(code || "").trim().toLowerCase())
   );
+}
+
+function isDeviceBanned(deviceId) {
+  const id = String(deviceId || "").trim().toLowerCase();
+  if (!id) return false;
+  return Boolean(authState.bannedDevices && authState.bannedDevices[id]);
 }
 
 function signToken(payloadObj) {
@@ -169,8 +181,10 @@ function authFromHeadersOrQuery(req, url, body = null) {
     body?.deviceId ||
     ""
   ).trim();
+  if (authState.shutdown) return null;
   const data = verifyToken(token);
   if (!data || !data.deviceId || data.deviceId !== deviceId) return null;
+  if (isDeviceBanned(data.deviceId)) return null;
   if (isRevoked(data.name, data.deviceId, data.code)) return null;
   return data;
 }
@@ -327,14 +341,37 @@ const server = http.createServer(async (req, res) => {
   const url = new URL(req.url ?? "/", "http://localhost");
   const pathname = url.pathname;
 
+  // 0. Public site status & emergency admin restore
+  if (pathname === "/auth/status" && req.method === "GET") {
+    return sendJson(res, 200, { shutdown: Boolean(authState.shutdown) });
+  }
+
+  if (pathname === "/auth/restore" && req.method === "POST") {
+    const body = await readJsonBody(req);
+    const key = String(req.headers["x-admin-key"] || body.adminKey || body.code || "").trim();
+    if (key !== ADMIN_KEY) {
+      return sendJson(res, 401, { ok: false, error: "Invalid admin code." });
+    }
+    authState.shutdown = false;
+    authState.shutdownAt = null;
+    saveState();
+    return sendJson(res, 200, { ok: true, shutdown: false });
+  }
+
   // 1. Claim a one-time invite code on a device
   if (pathname === "/auth/claim" && req.method === "POST") {
+    if (authState.shutdown) {
+      return sendJson(res, 503, { allowed: false, shutdown: true, error: "This page failed to load." });
+    }
     const body = await readJsonBody(req);
     const code = String(body.code || "").trim().toUpperCase();
     const deviceId = String(body.deviceId || "").trim();
 
     if (!code || !deviceId || deviceId.length < 8) {
       return sendJson(res, 400, { allowed: false, error: "Please enter a valid invite code." });
+    }
+    if (isDeviceBanned(deviceId)) {
+      return sendJson(res, 403, { allowed: false, banned: true, error: "This device has been permanently banned." });
     }
     const userName = authState.invites[code];
     if (!userName) {
@@ -367,13 +404,22 @@ const server = http.createServer(async (req, res) => {
 
   // 2. Verify an already-claimed device token
   if (pathname === "/auth/verify" && req.method === "POST") {
+    if (authState.shutdown) {
+      return sendJson(res, 503, { allowed: false, shutdown: true, error: "This page failed to load." });
+    }
     const body = await readJsonBody(req);
     const token = String(body.token || "").trim();
     const deviceId = String(body.deviceId || "").trim();
+    if (isDeviceBanned(deviceId)) {
+      return sendJson(res, 403, { allowed: false, banned: true, error: "This device has been permanently banned." });
+    }
     const data = verifyToken(token);
 
     if (!data || !data.deviceId || data.deviceId !== deviceId) {
       return sendJson(res, 403, { allowed: false, error: "Device session invalid. Enter your invite code." });
+    }
+    if (isDeviceBanned(data.deviceId)) {
+      return sendJson(res, 403, { allowed: false, banned: true, error: "This device has been permanently banned." });
     }
     if (isRevoked(data.name, data.deviceId, data.code)) {
       return sendJson(res, 403, { allowed: false, error: "Access revoked for this device." });
@@ -395,7 +441,9 @@ const server = http.createServer(async (req, res) => {
         invites: authState.invites,
         claimed: authState.claimed,
         revoked: [...getRevokedSet()],
-        unlimited: unlimitedList
+        unlimited: unlimitedList,
+        bannedDevices: authState.bannedDevices || {},
+        shutdown: Boolean(authState.shutdown)
       });
     }
     if (pathname === "/auth/admin/create" && req.method === "POST") {
@@ -434,10 +482,60 @@ const server = http.createServer(async (req, res) => {
       saveState();
       return sendJson(res, 200, { unrevoked: true, target });
     }
+    if (pathname === "/auth/admin/ban-device" && req.method === "POST") {
+      const body = await readJsonBody(req);
+      const deviceId = String(body.deviceId || "").trim();
+      if (!deviceId) return sendJson(res, 400, { error: "Device ID required" });
+      const key = deviceId.toLowerCase();
+      if (!authState.bannedDevices) authState.bannedDevices = {};
+      authState.bannedDevices[key] = {
+        deviceId,
+        name: String(body.name || "").trim(),
+        code: String(body.code || "").trim().toUpperCase(),
+        reason: String(body.reason || "Permabanned by admin").trim(),
+        bannedAt: new Date().toISOString()
+      };
+      saveState();
+      for (const client of [...sseClients]) {
+        if (String(client.deviceId || "").toLowerCase() === key) {
+          pushSse(client, "banned", { deviceId, error: "This device has been permanently banned." });
+          try { client.res.end(); } catch {}
+          sseClients.delete(client);
+        }
+      }
+      broadcastEvent("presence", { users: getAllUsers(), online: getOnlineUsers() });
+      return sendJson(res, 200, { banned: true, deviceId });
+    }
+    if (pathname === "/auth/admin/unban-device" && req.method === "POST") {
+      const body = await readJsonBody(req);
+      const deviceId = String(body.deviceId || "").trim().toLowerCase();
+      if (!deviceId) return sendJson(res, 400, { error: "Device ID required" });
+      if (authState.bannedDevices) delete authState.bannedDevices[deviceId];
+      saveState();
+      return sendJson(res, 200, { unbanned: true, deviceId });
+    }
+    if (pathname === "/auth/admin/shutdown" && req.method === "POST") {
+      authState.shutdown = true;
+      authState.shutdownAt = new Date().toISOString();
+      saveState();
+      for (const client of [...sseClients]) {
+        pushSse(client, "shutdown", { shutdown: true });
+        try { client.res.end(); } catch {}
+        sseClients.delete(client);
+      }
+      return sendJson(res, 200, { ok: true, shutdown: true });
+    }
+    if (pathname === "/auth/admin/restore" && req.method === "POST") {
+      authState.shutdown = false;
+      authState.shutdownAt = null;
+      saveState();
+      return sendJson(res, 200, { ok: true, shutdown: false });
+    }
   }
 
   // 4. Quilt Chat Real-Time Endpoints
   if (pathname === "/chat/stream" && req.method === "GET") {
+    if (authState.shutdown) return sendJson(res, 503, { shutdown: true, error: "This page failed to load." });
     const user = authFromHeadersOrQuery(req, url);
     if (!user) return sendJson(res, 401, { error: "Unauthorized" });
 
@@ -450,7 +548,7 @@ const server = http.createServer(async (req, res) => {
     });
     res.flushHeaders?.();
 
-    const client = { name: user.name, res };
+    const client = { name: user.name, deviceId: user.deviceId, res };
     sseClients.add(client);
     pushSse(client, "snapshot", buildUserChatSnapshot(user.name));
     broadcastEvent("presence", { users: getAllUsers(), online: getOnlineUsers() });
